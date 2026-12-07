@@ -2,7 +2,6 @@
 构建 ASGI 应用并装配接口与启动生命周期。
 """
 
-import inspect
 import json
 import os
 from collections.abc import Mapping
@@ -15,7 +14,8 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.exceptions import HTTPException
-from starlette.types import ExceptionHandler
+from starlette.routing import request_response
+from starlette.types import ExceptionHandler, Receive, Scope, Send
 
 from app.adapters.observability.otel import build_observation_port
 from app.adapters.web.correlation import CorrelationIdMiddleware
@@ -372,6 +372,7 @@ def resolve_cors_policy(allowed_hosts: Any) -> tuple[list[str], bool]:
 _ENV_SERVE_FRONTEND: str = "MOVIEPILOT_SERVE_FRONTEND"
 _RESERVED_FRONTEND_FALLBACK_ROOTS: tuple[str, ...] = (
     "/api",
+    "/assets",
     "/cookiecloud",
     "/docs",
     "/redoc",
@@ -401,47 +402,25 @@ def _is_reserved_backend_path(path: str) -> bool:
     :param path: 请求 URL 的绝对路径。
     :return: 若请求路径匹配保留后端路径前缀则返回 True，否则返回 False。
     """
+    api_root = str(get_runtime_setting("API_V1_STR") or "").rstrip("/")
     return any(
-        path == root or path.startswith(f"{root}/")
-        for root in _RESERVED_FRONTEND_FALLBACK_ROOTS
+        root and (path == root or path.startswith(f"{root}/"))
+        for root in (*_RESERVED_FRONTEND_FALLBACK_ROOTS, api_root)
     )
 
 
-def _find_matching_exception_handler(
-    handlers: dict[Any, Callable[..., Any]],
-    exception: Exception,
-) -> Optional[Callable[..., Any]]:
+def _frontend_request_path(scope: Scope) -> str:
     """
-    按异常类型的继承层次匹配最具体的已注册异常处理器。
+    返回不含 ASGI 部署前缀的请求路径。
 
-    :param handlers: 已注册的异常类型到处理器的映射字典。
-    :param exception: 触发委派的异常实例。
-    :return: 最具体的匹配处理器，未匹配到时返回 None。
+    :param scope: 当前请求的 ASGI scope。
+    :return: 路由器使用的应用内绝对路径。
     """
-    for exception_type in type(exception).__mro__:
-        handler = handlers.get(exception_type)
-        if handler is not None:
-            return handler
-    return None
-
-
-async def _invoke_exception_handler(
-    handler: Callable[..., Any],
-    request: Request,
-    exc: Exception,
-) -> Response:
-    """
-    执行同步或异步异常处理器并返回响应。
-
-    :param handler: 异常处理回调。
-    :param request: 触发异常的请求对象。
-    :param exc: 异常实例。
-    :return: 处理器生成的 HTTP 响应。
-    """
-    response = handler(request, exc)
-    if inspect.isawaitable(response):
-        response = await response
-    return response
+    path = str(scope["path"])
+    root = str(scope.get("root_path", "")).rstrip("/")
+    if root and (path == root or path.startswith(f"{root}/")):
+        return path[len(root):] or "/"
+    return path
 
 
 def _resolve_frontend_root(
@@ -509,60 +488,53 @@ def _resolve_spa_target_file(
     return None, False
 
 
-def _install_spa_fallback_handler(
+def _install_spa_router_fallback(
     app: FastAPI,
     frontend: Path,
     index_file: Path,
 ) -> None:
     """
-    向应用注册 SPA 404 回退处理器，保留后端错误委派。
+    仅在路由器未匹配请求时尝试托管 SPA，不替换异常处理器或遮挡动态路由。
 
-    :param app: 接收 404 回退处理器的 FastAPI 实例。
+    :param app: 接收未匹配路由回退的 FastAPI 实例。
     :param frontend: 前端根目录路径。
     :param index_file: SPA 首页文件路径。
     """
-    previous_status_handler = app.exception_handlers.get(404)
-    exception_handlers = {
-        key: handler
-        for key, handler in app.exception_handlers.items()
-        if isinstance(key, type) and issubclass(key, Exception)
-    }
+    previous_default = app.router.default
 
-    async def _delegate_404(request: Request, exc: Exception) -> Response:
+    def serve_frontend(request: Request) -> FileResponse:
         """
-        委派调用原始 404 处理器或通用异常处理器。
+        由框架执行同步文件系统探测，越界路径仍由后端处理为 404。
 
-        :param request: 当前请求对象。
-        :param exc: 触发 404 的异常对象。
-        :return: 委派处理后的 HTTP 响应。
+        :param request: 未匹配其他路由的前端请求。
+        :return: 静态文件或 SPA 首页响应。
+        :raises HTTPException: 请求的文件路径越界。
         """
-        handler = previous_status_handler or _find_matching_exception_handler(
-            exception_handlers, exc
-        )
-        if handler is None:
-            return JSONResponse({"detail": "Not Found"}, status_code=404)
-        return await _invoke_exception_handler(handler, request, exc)
-
-    @app.exception_handler(404)
-    async def _spa_fallback(request: Request, exc: Exception) -> Response:
-        """
-        处理未命中路由的静态文件或 SPA 首页回退。
-
-        :param request: 当前请求对象。
-        :param exc: 未命中路由产生的 404 异常。
-        :return: 静态文件响应、SPA 首页响应或委派错误响应。
-        """
-        path = request.url.path
-        if _is_reserved_backend_path(path) or request.method not in ("GET", "HEAD"):
-            return await _delegate_404(request, exc)
-
-        target, is_traversal = _resolve_spa_target_file(frontend, path)
+        target, is_traversal = _resolve_spa_target_file(frontend, _frontend_request_path(request.scope))
         if is_traversal:
-            return await _delegate_404(request, exc)
-        if target is not None:
-            return FileResponse(target)
+            raise HTTPException(status_code=404)
+        return FileResponse(target or index_file)
 
-        return FileResponse(index_file)
+    frontend_asgi = request_response(serve_frontend)
+
+    async def default(scope: Scope, receive: Receive, send: Send) -> None:
+        """
+        仅将非保留的 GET/HEAD 请求交给 SPA 路由回退。
+
+        :param scope: 当前请求的 ASGI scope。
+        :param receive: ASGI 请求接收回调。
+        :param send: ASGI 响应发送回调。
+        """
+        if (
+            scope["type"] != "http"
+            or scope["method"] not in ("GET", "HEAD")
+            or _is_reserved_backend_path(_frontend_request_path(scope))
+        ):
+            await previous_default(scope, receive, send)
+            return
+        await frontend_asgi(scope, receive, send)
+
+    app.router.default = default
 
 
 def mount_frontend(app: FastAPI) -> None:
@@ -583,7 +555,7 @@ def mount_frontend(app: FastAPI) -> None:
 
     frontend, index_file = resolved
     _mount_assets_if_present(app, frontend)
-    _install_spa_fallback_handler(app, frontend, index_file)
+    _install_spa_router_fallback(app, frontend, index_file)
 
 
 def create_app() -> FastAPI:

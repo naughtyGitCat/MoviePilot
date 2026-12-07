@@ -221,6 +221,9 @@ class ResourceHelper:
         """
         if not get_runtime_setting("AUTO_UPDATE_RESOURCE") or SystemUtils.is_frozen():
             return None
+        if SystemUtils.is_windows():
+            logger.info("Windows 站点资源只允许随安装包更新")
+            return None
         if auth_version is None or indexer_version is None:
             configured_auth, configured_indexer = get_resource_versions()
             auth_version = auth_version or configured_auth
@@ -298,6 +301,9 @@ class ResourceHelper:
         """
         有限重试资源目录 API，补齐待下载地址和大小；API 沿用全局代理。
         """
+        resources = update_info.get("files") or []
+        if any(str(resource.get("name") or "").endswith(".pyd") for resource in resources):
+            raise RuntimeError("Windows 原生站点资源只允许随安装包更新")
         response = self._request_with_retry(
             lambda: self._get_response(self._files_api, get_runtime_setting("PROXY"), 30),
             "读取站点资源目录",
@@ -312,12 +318,8 @@ class ResourceHelper:
             if isinstance(item, dict) and item.get("name")
         }
         download_files: list[dict[str, Any]] = []
-        for resource in update_info.get("files") or []:
+        for resource in resources:
             name = str(resource.get("name") or "")
-            # Windows 版：sites.*.pyd 只允许以安装包方式更新，避免破坏签名校验
-            if name.endswith(".pyd"):
-                logger.warning(f"{name} 只允许以安装包方式进行更新")
-                continue
             remote = files_by_name.get(name) or {}
             if not remote.get("download_url"):
                 raise RuntimeError(f"资源仓库缺少下载地址：{name}")

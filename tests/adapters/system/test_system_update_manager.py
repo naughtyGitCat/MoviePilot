@@ -795,6 +795,36 @@ def test_resource_manifest_requires_complete_current_platform_package(monkeypatc
         manager._validate_resource_manifest(prepared)
 
 
+def test_request_install_rejects_prepared_windows_site_resources(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """
+    旧版本留下的完整 Windows 资源包也不得生成重启安装意图。
+
+    :param monkeypatch: 模拟 Windows 的资源文件集合。
+    :param tmp_path: 隔离更新状态与暂存文件。
+    """
+    manager = _manager(monkeypatch, tmp_path)
+    names = ["user.sites.v3.bin", "sites.cp314-win_amd64.pyd"]
+    monkeypatch.setattr(
+        update_module.ResourceHelper, "_get_needed_files", classmethod(lambda _cls: names),
+    )
+    manager._resource_dir.mkdir(parents=True)
+    files = []
+    for name in names:
+        path = manager._resource_dir / name
+        path.write_bytes(b"resource")
+        files.append({"name": name, "path": str(path), "sha256": manager._sha256(path)})
+    manager._merge_prepared_manifest({"resource_package_version": "10", "resource_files": files})
+    manager._write_item("resources", state="ready", version="10", can_install=True)
+
+    success, message = manager.request_install("resources")
+
+    assert not success
+    assert "只允许随安装包更新" in message
+    assert not manager._install_file.exists()
+
+
 def test_request_install_rejects_modified_prepared_package(monkeypatch, tmp_path):
     """
     已准备的更新包被修改后，安装请求必须拒绝校验失败的内容。
