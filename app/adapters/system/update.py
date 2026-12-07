@@ -1733,6 +1733,8 @@ class SystemUpdateManager(metaclass=SingletonClass):
         if not isinstance(files, list) or not files:
             raise RuntimeError("站点资源更新清单为空")
         expected_names = set(ResourceHelper._get_needed_files())
+        if any(name.endswith(".pyd") for name in expected_names):
+            raise RuntimeError("Windows 站点资源只允许随安装包更新")
         actual_names = {
             str(item.get("name") or "") for item in files if isinstance(item, dict)
         }
