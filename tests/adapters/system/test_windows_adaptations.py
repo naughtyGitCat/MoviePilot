@@ -3,7 +3,7 @@ Windows 安装版配置、重启、资源更新与前端托管的回归测试。
 """
 
 from pathlib import Path
-from types import SimpleNamespace
+from threading import get_ident
 from unittest.mock import Mock
 
 import pytest
@@ -132,30 +132,47 @@ def test_windows_restart_reports_missing_and_failed_commands(
     run.assert_called_once_with(["start", "", str(target)], shell=True)
 
 
-def test_resource_update_skips_pyd_before_remote_lookup(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_windows_resource_check_skips_installer_managed_package(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """
-    验证 .pyd 不查询远端清单，其他资源扩展名仍正常保留。
+    即使开启资源自动更新，Windows 也不检查无法热更新的完整包。
+
+    :param monkeypatch: 隔离 Windows 平台检测和远端清单读取。
     """
-    payload = [
-        {"name": "sites.cp314-win_amd64.pyd", "type": "auth"},
-        {"name": "index.bin", "type": "indexer"},
-        {"name": "native.so", "type": "indexer"},
-    ]
-    response = SimpleNamespace(
-        status_code=200,
-        json=lambda: [
-            {"name": "index.bin", "download_url": "https://example.test/index", "size": 12},
-            {"name": "native.so", "download_url": "https://example.test/native", "size": 34},
-        ],
-    )
+    monkeypatch.setattr(resource_module.SystemUtils, "is_windows", lambda: True)
+    monkeypatch.setattr(resource_module.SystemUtils, "is_frozen", lambda: False)
+    monkeypatch.setattr(resource_module, "get_runtime_setting", lambda _key: True)
+    load_manifest = Mock()
+    helper = ResourceHelper()
+    monkeypatch.setattr(helper, "_load_resource_info", load_manifest)
+
+    assert helper.get_update_info(auth_version="1", indexer_version="1") is None
+    load_manifest.assert_not_called()
+
+
+def test_resource_update_rejects_installer_managed_pyd_before_remote_lookup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    验证安装包管理的 .pyd 不会生成不完整暂存清单，也不会触发目录请求。
+
+    :param monkeypatch: 隔离资源目录请求。
+    """
     request = Mock()
-    request.get_res.return_value = response
     monkeypatch.setattr(resource_module, "RequestUtils", lambda **_kwargs: request)
 
-    result = ResourceHelper().get_download_files({"files": payload})
+    with pytest.raises(RuntimeError, match="只允许随安装包更新"):
+        ResourceHelper().get_download_files(
+            {
+                "files": [
+                    {"name": "user.sites.v3.bin", "type": "auth"},
+                    {"name": "sites.cp314-win_amd64.pyd", "type": "indexer"},
+                ]
+            }
+        )
 
-    assert [item["name"] for item in result] == ["index.bin", "native.so"]
-    assert [item["size"] for item in result] == [12, 34]
+    request.get_res.assert_not_called()
 
 
 @pytest.mark.parametrize("enabled", [False, True])
@@ -190,6 +207,51 @@ def test_frontend_mount_switch_and_static_routes(
     assert client.head("/library/season/1").status_code == 200
 
 
+@pytest.mark.parametrize("root_path", ["", "/proxy"])
+@pytest.mark.parametrize(
+    ("method", "path"),
+    [
+        ("GET", "/custom-api/missing"),
+        ("HEAD", "/custom-api/missing"),
+        ("GET", "/assets/missing.js"),
+        ("HEAD", "/assets/missing.js"),
+    ],
+)
+def test_frontend_fallback_preserves_custom_api_and_missing_asset_404(
+    frontend_tree: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    method: str,
+    path: str,
+    root_path: str,
+) -> None:
+    """
+    验证自定义 API 前缀和缺失静态资源不会回退成 SPA 首页。
+
+    :param frontend_tree: 本用例使用的前端资源目录。
+    :param monkeypatch: 隔离 API 前缀及前端路径。
+    :param method: 当前 HTTP 方法。
+    :param path: 应保留 404 的 URL 路径。
+    :param root_path: 反向代理挂载前缀。
+    """
+    _configure_frontend(monkeypatch, frontend_tree)
+    runtime_values = {
+        "FRONTEND_PATH": str(frontend_tree),
+        "API_V1_STR": "/custom-api",
+    }
+    monkeypatch.setattr(
+        "app.factory.get_runtime_setting", lambda key: runtime_values[key]
+    )
+    app = FastAPI()
+    mount_frontend(app)
+
+    client = TestClient(app, root_path=root_path)
+    response = client.request(method, f"{root_path}{path}")
+
+    assert response.status_code == 404
+    assert "<main>frontend</main>" not in response.text
+    assert client.get(f"{root_path}/home").text == "<main>frontend</main>"
+
+
 def test_frontend_mount_is_noop_without_directory_or_index(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -203,7 +265,7 @@ def test_frontend_mount_is_noop_without_directory_or_index(
     monkeypatch.setenv("MOVIEPILOT_SERVE_FRONTEND", "true")
     missing = tmp_path / "missing"
     monkeypatch.setattr(
-        "app.runtime.settings.get_runtime_setting", lambda _key: str(missing)
+        "app.factory.get_runtime_setting", lambda _key: str(missing)
     )
     app = FastAPI()
     mount_frontend(app)
@@ -212,7 +274,7 @@ def test_frontend_mount_is_noop_without_directory_or_index(
     empty = tmp_path / "empty"
     empty.mkdir()
     monkeypatch.setattr(
-        "app.runtime.settings.get_runtime_setting", lambda _key: str(empty)
+        "app.factory.get_runtime_setting", lambda _key: str(empty)
     )
     app_without_index = FastAPI()
     mount_frontend(app_without_index)
@@ -259,6 +321,8 @@ def test_frontend_preserves_status_handler_priority_and_sync_support(
     """
     _configure_frontend(monkeypatch, frontend_tree)
     app = FastAPI()
+    event_loop_threads: list[int] = []
+    handler_threads: list[int] = []
 
     def status_handler(_request: Request, _exc: Exception) -> JSONResponse:
         """
@@ -268,6 +332,7 @@ def test_frontend_preserves_status_handler_priority_and_sync_support(
         :param _exc: 当前 404 异常
         :return: 标记状态处理器优先级的响应
         """
+        handler_threads.append(get_ident())
         return JSONResponse(
             {"handler": "status"},
             status_code=404,
@@ -286,22 +351,26 @@ def test_frontend_preserves_status_handler_priority_and_sync_support(
 
     app.add_exception_handler(404, status_handler)
     app.add_exception_handler(HTTPException, exception_handler)
+    mount_frontend(app)
 
-    @app.get("/api/status-priority")
+    @app.get("/backend-action")
     async def missing_api_route() -> None:
         """
         产生状态码处理器优先级测试所需的 API 404。
 
         :raises HTTPException: 每次调用均返回 404
         """
+        event_loop_threads.append(get_ident())
         raise HTTPException(status_code=404, detail="missing")
 
-    mount_frontend(app)
-    response = TestClient(app).get("/api/status-priority")
+    response = TestClient(app).get("/backend-action")
 
     assert response.status_code == 404
     assert response.json() == {"handler": "status"}
     assert response.headers["X-Handler"] == "status"
+    assert event_loop_threads
+    assert handler_threads
+    assert event_loop_threads[0] != handler_threads[0]
 
 
 def test_frontend_preserves_upstream_api_error_and_cors_docs(
