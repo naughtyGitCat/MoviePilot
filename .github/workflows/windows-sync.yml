@@ -1,0 +1,152 @@
+name: Prepare Windows Sync Candidate
+
+on:
+  workflow_dispatch:
+    inputs:
+      upstream_tag:
+        description: '上游稳定版 v3.x.y；留空取最新稳定版'
+        type: string
+  schedule:
+    - cron: '23 18 * * *'
+
+permissions: {}
+
+concurrency:
+  group: windows-upstream-sync
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    if: github.repository == 'naughtyGitCat/MoviePilot' && github.ref == 'refs/heads/v3-static'
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    permissions:
+      contents: read
+    outputs:
+      candidate: ${{ steps.prepare.outputs.candidate }}
+      published: ${{ steps.prepare.outputs.published }}
+      source: ${{ steps.prepare.outputs.source }}
+      tag: ${{ steps.prepare.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Resolve and replay the released upstream source
+        id: prepare
+        shell: bash
+        env:
+          REQUESTED_TAG: ${{ inputs.upstream_tag }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="$REQUESTED_TAG"
+          if [[ -z "$tag" ]]; then
+            tag=$(gh api repos/jxxghp/MoviePilot/releases/latest --jq .tag_name)
+          fi
+          [[ "$tag" =~ ^v3\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || { printf '只支持上游 V3 稳定版 tag。\n' >&2; exit 1; }
+          gh api "repos/jxxghp/MoviePilot/releases/tags/$tag" \
+            --jq 'if .draft or .prerelease then error("not a stable release") else .tag_name end' >/dev/null
+          published=$(git rev-parse HEAD)
+          [[ "$published" == "$GITHUB_SHA" ]] || exit 1
+          ref="refs/heads/sync/windows/$tag/$published"
+          existing=$(git ls-remote --heads origin "$ref")
+          if [[ -n "$existing" ]]; then
+            printf '已存在同一稳定版和发布分支的候选：`%s`\n' "$ref" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          git fetch --no-tags https://github.com/jxxghp/MoviePilot.git \
+            refs/heads/v3:refs/remotes/upstream/v3 \
+            "refs/tags/$tag:refs/windows-upstream-release/$tag"
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          mkdir -p "$RUNNER_TEMP/windows-sync"
+          cp scripts/windows_release_candidate.py "$RUNNER_TEMP/windows_release_candidate.py"
+          python3 -I "$RUNNER_TEMP/windows_release_candidate.py" \
+            --tag "$tag" --published "$published" \
+            --upstream "$(git rev-parse refs/remotes/upstream/v3)" \
+            --release "$(git rev-parse "refs/windows-upstream-release/$tag^{commit}")" \
+            > "$RUNNER_TEMP/windows-sync/result.json"
+          if [[ $(jq -r '.candidate // ""' "$RUNNER_TEMP/windows-sync/result.json") == '' ]]; then
+            printf '当前发布版不落后于 `%s`，无需创建候选。\n' "$tag" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          jq -r 'to_entries[] | "\(.key)=\(.value)"' "$RUNNER_TEMP/windows-sync/result.json" >> "$GITHUB_OUTPUT"
+          git diff --check HEAD^1 HEAD
+          git diff --check "$(jq -r .source "$RUNNER_TEMP/windows-sync/result.json")" HEAD
+          git update-ref refs/heads/windows-sync-output HEAD
+          git bundle create "$RUNNER_TEMP/windows-sync/candidate.bundle" refs/heads/windows-sync-output "^$published"
+      - uses: astral-sh/setup-uv@v10.0.1
+        if: steps.prepare.outputs.candidate != ''
+        with:
+          python-version: '3.14'
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+      - name: Check the candidate host and locked dependencies
+        if: steps.prepare.outputs.candidate != ''
+        shell: bash
+        run: |
+          set -euo pipefail
+          uv lock --check
+          uv sync --locked
+          uv sync --locked --offline --inexact --no-dev --check
+          uv run --locked --no-sync pytest -q \
+            tests/contracts/architecture/test_architecture_dependencies.py \
+            tests/adapters/system/test_windows_adaptations.py \
+            tests/adapters/system/test_system_update_manager.py
+          uv run --locked --no-sync python scripts/architecture/baseline.py --check-host
+          uv run --locked --no-sync python tests/run.py
+      - uses: actions/upload-artifact@v4
+        if: steps.prepare.outputs.candidate != ''
+        with:
+          name: windows-sync-bundle
+          path: ${{ runner.temp }}/windows-sync/candidate.bundle
+          if-no-files-found: error
+          retention-days: 14
+
+  handoff:
+    needs: verify
+    if: needs.verify.outputs.candidate != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-sync-bundle
+          path: ${{ runner.temp }}/windows-sync
+      - name: Publish an immutable candidate ref without moving v3-static
+        shell: bash
+        env:
+          CANDIDATE: ${{ needs.verify.outputs.candidate }}
+          PUBLISHED: ${{ needs.verify.outputs.published }}
+          SOURCE: ${{ needs.verify.outputs.source }}
+          UPSTREAM_TAG: ${{ needs.verify.outputs.tag }}
+        run: |
+          set -euo pipefail
+          for sha in "$CANDIDATE" "$PUBLISHED" "$SOURCE"; do [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || exit 1; done
+          [[ "$PUBLISHED" == "$GITHUB_SHA" ]] || exit 1
+          [[ "$UPSTREAM_TAG" =~ ^v3\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || exit 1
+          bundle="$RUNNER_TEMP/windows-sync/candidate.bundle"
+          git bundle verify "$bundle"
+          git fetch --no-tags "$bundle" refs/heads/windows-sync-output:refs/heads/verified-windows-sync
+          [[ $(git rev-parse verified-windows-sync) == "$CANDIDATE" ]] || exit 1
+          [[ $(git rev-parse "$CANDIDATE^2") == "$PUBLISHED" ]] || exit 1
+          [[ $(git rev-parse "$CANDIDATE^{tree}") == $(git rev-parse "$CANDIDATE^1^{tree}") ]] || exit 1
+          git merge-base --is-ancestor "$SOURCE" "$CANDIDATE^1"
+          current=$(git ls-remote --heads origin refs/heads/v3-static | cut -f1)
+          if [[ "$current" != "$PUBLISHED" ]]; then
+            printf '验收期间 `v3-static` 已推进，本候选保留为产物，不发布引用。\n' >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          ref="refs/heads/sync/windows/$UPSTREAM_TAG/$PUBLISHED"
+          if [[ -n $(git ls-remote --heads origin "$ref") ]]; then
+            printf '候选引用已存在，不覆盖：`%s`\n' "$ref" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          git -c core.hooksPath=/dev/null push origin "$CANDIDATE:$ref"
+          printf '上游 `%s` / 源码 `%s`；Windows 候选 `%s` (`%s`)。未移动 `v3-static`。\n' \
+            "$UPSTREAM_TAG" "$SOURCE" "$CANDIDATE" "$ref" >> "$GITHUB_STEP_SUMMARY"
