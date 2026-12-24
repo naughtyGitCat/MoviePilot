@@ -25,6 +25,7 @@ ALLOWED_ACTION_REFS = {
     "actions/setup-python@v7",
     "actions/github-script@v9",
     "actions/stale@v11",
+    "actions/create-github-app-token@v3",
     "astral-sh/setup-uv@v10.0.1",
     "docker/metadata-action@v6",
     "docker/setup-qemu-action@v4",
