@@ -110,12 +110,22 @@ jobs:
     needs: verify
     if: needs.verify.outputs.candidate != ''
     runs-on: ubuntu-latest
+    environment: windows-sync-handoff
     permissions:
-      contents: write
+      contents: read
     steps:
+      - name: Create candidate handoff token
+        id: app-token
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ vars.WINDOWS_SYNC_APP_CLIENT_ID }}
+          private-key: ${{ secrets.WINDOWS_SYNC_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-workflows: write
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
+          token: ${{ steps.app-token.outputs.token }}
       - uses: actions/download-artifact@v8
         with:
           name: windows-sync-bundle
